@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from justdial.api import company_find
 from justdial.refs import resolve_query
-from scraper_errors import BadRequest, NotFound, UpstreamError
+from scraper_errors import BadRequest, NotFound, Unavailable, UpstreamError
 
 app = FastAPI(title="Justdial Business Lookup")
 
@@ -31,6 +31,9 @@ def business_details(
         return JSONResponse({"error": f"justdial rejected the request: {e}"}, status_code=400)
     except NotFound as e:
         return JSONResponse({"error": str(e) or "not found"}, status_code=404)
+    except Unavailable as e:
+        return JSONResponse({"error_code": "UPSTREAM_BLOCKED", "error": str(e)}, status_code=503,
+                            headers={"Retry-After": str(e.retry_after)})
     except UpstreamError as e:
         return JSONResponse({"error": f"justdial is unreachable or blocked: {e}"}, status_code=502)
     return {"query": name, "city": city, "results": found["results"]}

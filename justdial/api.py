@@ -14,10 +14,12 @@ Caching (cache.cached_call, cache_config TTLs):
     for a free listing that prints none.
   * reviews / photos / suggest cache their own responses.
 """
+import json
 import math
 
+import persistent_cache
 from cache import cached_call
-from scraper_errors import NotFound
+from scraper_errors import NotFound, Unavailable, UpstreamError
 from justdial import cache_config as ttl
 from justdial import parsers, refs
 from justdial.fetch import (fetch_call_allocate, fetch_detail, fetch_listing_api, fetch_photos,
@@ -28,6 +30,39 @@ PAGE_SIZE = 10          # the site's own page size (listing API, reviews)
 MAX_RESULTS = 100       # the site hands out at most 100 docids per search
 
 
+# ---- last-known-good fallback, for every public endpoint below ------------------
+
+def _mark_stale(value):
+    """`value`, flagged as the cached answer it is. Dict responses (all 7
+    endpoints today) get the flags merged in; any other shape is wrapped so
+    the flags are never lost, whatever the endpoint returns."""
+    if isinstance(value, dict):
+        value = dict(value)
+        value["data_source"] = "cached"
+        value["is_stale"] = True
+        return value
+    return {"data_source": "cached", "is_stale": True, "data": value}
+
+
+def _resilient(endpoint, params, live):
+    """Run `live()`. On success, remember it as the latest good answer for
+    `params` (a failed call never overwrites it). On an upstream failure
+    (blocked / unreachable — never NotFound/BadRequest, those are real
+    answers), serve that last good answer back instead, marked stale; if
+    there isn't one, raise Unavailable (-> HTTP 503, UPSTREAM_BLOCKED)."""
+    key = endpoint + ":" + json.dumps(params, sort_keys=True, default=str)
+    try:
+        result = live()
+    except UpstreamError as e:
+        cached = persistent_cache.get(key)
+        if cached is not None:
+            return _mark_stale(cached)
+        raise Unavailable(f"{endpoint}: justdial is unreachable or blocking this server, "
+                          f"and no cached data is available for this request ({e})") from e
+    persistent_cache.remember(key, result)
+    return result
+
+
 # ---- categories/suggest -------------------------------------------------------
 
 def _suggest(query, city):
@@ -36,7 +71,8 @@ def _suggest(query, city):
 
 
 def categories_suggest(**data):
-    return cached_call("justdial.suggest", data, _suggest, ttl.SUGGEST_CACHE)
+    return _resilient("categories_suggest", data,
+                      lambda: cached_call("justdial.suggest", data, _suggest, ttl.SUGGEST_CACHE))
 
 
 # ---- companies/search ---------------------------------------------------------
@@ -99,21 +135,25 @@ def company_find(query, city=None, area=None, page=1, sort=None, top_rated=None,
     A free-text name with no listing match (a typo, or too specific for the
     listing search) falls back to the same autosuggest lookup the site's own
     search box uses, which resolves it straight to a business, if any."""
-    search = companies_search(query, city, area, page, sort, top_rated, open_now)
-    rows = search["results"]
-    if not rows and page == 1 and query.get("text"):
-        suggest_city = search.get("city") or city
-        if suggest_city:
-            suggestions = categories_suggest(query=query["text"], city=suggest_city)["results"]
-            rows = [r for r in suggestions if r.get("type") == "business"]
-    results = []
-    for r in rows:
-        try:
-            results.append(_record(_docid(r["id"])))
-        except NotFound:
-            continue                   # a suggestion can echo back unmatched text as a fake "business"
-    search["results"] = results
-    return search
+    def live():
+        search = companies_search(query, city, area, page, sort, top_rated, open_now)
+        rows = search["results"]
+        if not rows and page == 1 and query.get("text"):
+            suggest_city = search.get("city") or city
+            if suggest_city:
+                suggestions = categories_suggest(query=query["text"], city=suggest_city)["results"]
+                rows = [r for r in suggestions if r.get("type") == "business"]
+        results = []
+        for r in rows:
+            try:
+                results.append(_record(_docid(r["id"])))
+            except NotFound:
+                continue               # a suggestion can echo back unmatched text as a fake "business"
+        search["results"] = results
+        return search
+    params = {"query": query, "city": city, "area": area, "page": page, "sort": sort,
+              "top_rated": top_rated, "open_now": open_now}
+    return _resilient("company_find", params, live)
 
 
 def _index(text, ncatid, city, area, sort, top_rated, open_now):
@@ -123,35 +163,39 @@ def _index(text, ncatid, city, area, sort, top_rated, open_now):
 
 
 def companies_search(query, city=None, area=None, page=1, sort=None, top_rated=None, open_now=None):
-    text, ncatid = query.get("text"), query.get("ncatid")
-    city = query.get("city") or city
-    area = query.get("area") or area
-    top_rated, open_now = bool(top_rated), bool(open_now)
-    index = _index(text, ncatid, city, area, sort, top_rated, open_now)
-    docids = index["docids"]
-    total = min(max(len(docids), len(index["results"])), MAX_RESULTS)
-    if page == 1:
-        results = index["results"]
-    else:
-        key = {"text": text, "ncatid": ncatid, "city": city, "area": area, "sort": sort,
-               "top_rated": top_rated, "open_now": open_now, "page": page}
-        results = cached_call("justdial.search_page", key, _search_page, ttl.SEARCH_CACHE)["results"]
-    return {
-        "query": index["query"] or text,
-        "city": index["city"] or city,
-        "area": index["area"] or area,
-        "title": index["title"],
-        "category": index["category"],
-        "is_free_text": index["is_free_text"],
-        "sort": sort.lower() if sort else "relevance",
-        "results": results,
-        "pagination": {
-            "page": page,
-            "items_per_page": PAGE_SIZE,
-            "total_pages": max(1, math.ceil(total / PAGE_SIZE)) if total else 1,
-            "total_count": total,
-        },
-    }
+    def live():
+        text, ncatid = query.get("text"), query.get("ncatid")
+        search_city = query.get("city") or city
+        search_area = query.get("area") or area
+        is_top_rated, is_open_now = bool(top_rated), bool(open_now)
+        index = _index(text, ncatid, search_city, search_area, sort, is_top_rated, is_open_now)
+        docids = index["docids"]
+        total = min(max(len(docids), len(index["results"])), MAX_RESULTS)
+        if page == 1:
+            results = index["results"]
+        else:
+            key = {"text": text, "ncatid": ncatid, "city": search_city, "area": search_area, "sort": sort,
+                   "top_rated": is_top_rated, "open_now": is_open_now, "page": page}
+            results = cached_call("justdial.search_page", key, _search_page, ttl.SEARCH_CACHE)["results"]
+        return {
+            "query": index["query"] or text,
+            "city": index["city"] or search_city,
+            "area": index["area"] or search_area,
+            "title": index["title"],
+            "category": index["category"],
+            "is_free_text": index["is_free_text"],
+            "sort": sort.lower() if sort else "relevance",
+            "results": results,
+            "pagination": {
+                "page": page,
+                "items_per_page": PAGE_SIZE,
+                "total_pages": max(1, math.ceil(total / PAGE_SIZE)) if total else 1,
+                "total_count": total,
+            },
+        }
+    params = {"query": query, "city": city, "area": area, "page": page, "sort": sort,
+              "top_rated": top_rated, "open_now": open_now}
+    return _resilient("companies_search", params, live)
 
 
 # ---- the shared business record -------------------------------------------------
@@ -173,9 +217,11 @@ def _record(docid):
 
 def company_details(company):
     """Everything on the public business page."""
-    record = dict(_record(_docid(company)))
-    record.pop("phone_allocation_id", None)
-    return record
+    def live():
+        record = dict(_record(_docid(company)))
+        record.pop("phone_allocation_id", None)
+        return record
+    return _resilient("company_details", {"company": company}, live)
 
 
 # ---- companies/phone ----------------------------------------------------------------
@@ -204,7 +250,8 @@ def _phone(docid):
 
 
 def company_phone(company):
-    return cached_call("justdial.phone", {"docid": _docid(company)}, _phone, ttl.PHONE_CACHE)
+    return _resilient("company_phone", {"company": company},
+                      lambda: cached_call("justdial.phone", {"docid": _docid(company)}, _phone, ttl.PHONE_CACHE))
 
 
 # ---- companies/reviews --------------------------------------------------------------
@@ -237,8 +284,10 @@ def _reviews(docid, page, sort):
 
 
 def company_reviews(company, page=1, sort="po"):
-    return cached_call("justdial.reviews", {"docid": _docid(company), "page": page, "sort": sort or "po"},
-                       _reviews, ttl.REVIEWS_CACHE)
+    def live():
+        return cached_call("justdial.reviews", {"docid": _docid(company), "page": page, "sort": sort or "po"},
+                           _reviews, ttl.REVIEWS_CACHE)
+    return _resilient("company_reviews", {"company": company, "page": page, "sort": sort}, live)
 
 
 # ---- companies/photos ---------------------------------------------------------------
@@ -248,4 +297,5 @@ def _photos(docid):
 
 
 def company_photos(company):
-    return cached_call("justdial.photos", {"docid": _docid(company)}, _photos, ttl.PHOTOS_CACHE)
+    return _resilient("company_photos", {"company": company},
+                      lambda: cached_call("justdial.photos", {"docid": _docid(company)}, _photos, ttl.PHOTOS_CACHE))

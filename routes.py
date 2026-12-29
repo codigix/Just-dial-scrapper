@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from bottle import request, response, route
 
 from schema_fields import load_query
-from scraper_errors import BadRequest, NotFound
+from scraper_errors import BadRequest, NotFound, Unavailable
 from justdial import api, schemas
 
 
@@ -73,6 +73,9 @@ def call(label, schema_cls, impl, paginated=False):
         return json_response({"error": f"justdial rejected the request: {e}"}, 400)
     except NotFound as e:
         return json_response({"error": str(e) or "not found"}, 404)
+    except Unavailable as e:
+        response.set_header("Retry-After", str(e.retry_after))
+        return json_response({"error_code": "UPSTREAM_BLOCKED", "error": str(e)}, 503)
     except Exception as e:                 # retries exhausted / blocked
         return json_response({"error": f"justdial {label} failed: {e}"}, 500)
     if paginated:

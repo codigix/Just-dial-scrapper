@@ -126,22 +126,91 @@ def _drop_session():
     sessions.drop(_local)
 
 
+class _Breaker:
+    """Thread-safe circuit breaker on Akamai blocks only (JustdialBlocked:
+    403/429/stub) — a timeout or 5xx never trips it. After `threshold`
+    blocks in a row it opens for `cooldown` seconds, failing every call
+    immediately with no network attempt; once the cooldown elapses exactly
+    one call is let through as a half-open probe (others still get denied
+    until that probe resolves), and any success resets the streak."""
+
+    def __init__(self, threshold, cooldown):
+        self.threshold = threshold
+        self.cooldown = cooldown
+        self.lock = threading.Lock()
+        self.fail_count = 0
+        self.opened_at = None
+        self.probe_inflight = False
+
+    def allow(self):
+        with self.lock:
+            if self.opened_at is None:
+                return True
+            if time.time() - self.opened_at < self.cooldown:
+                return False
+            if self.probe_inflight:
+                return False
+            self.probe_inflight = True
+            return True
+
+    def record_success(self):
+        with self.lock:
+            self.fail_count = 0
+            self.opened_at = None
+            self.probe_inflight = False
+
+    def record_blocked(self):
+        with self.lock:
+            self.probe_inflight = False
+            self.fail_count += 1
+            if self.fail_count >= self.threshold:
+                self.opened_at = time.time()
+
+    def record_other(self):
+        """A non-Blocked outcome (timeout, 5xx, NotFound, BadRequest, ...):
+        release the probe slot without touching the block streak."""
+        with self.lock:
+            self.probe_inflight = False
+
+
+_breaker = _Breaker(config.JUSTDIAL_BREAKER_THRESHOLD, config.JUSTDIAL_BREAKER_COOLDOWN)
+
+
 def _retrying(fn, attempts=None):
     """Run fn() under the shared retry policy (JustdialUpstreamError only;
     NotFound / BadRequest surface immediately). Each retry drops the
     session, so it leaves through a fresh sticky exit. The signed /api/*
     POSTs pass `attempts` = config.JUSTDIAL_API_EXIT_ATTEMPTS: their stub
-    is an instant per-exit verdict, so more exits are tried."""
+    is an instant per-exit verdict, so more exits are tried. The circuit
+    breaker (_Breaker) sits in front of every attempt: once it's open,
+    calls fail immediately instead of spending the retry ladder on an exit
+    that's already known to be blocked."""
     attempts = attempts or config.MAX_RETRIES
     last = None
     for attempt in range(1, attempts + 1):
+        if not _breaker.allow():
+            raise JustdialBlocked("circuit breaker open: repeated Akamai blocks from this exit")
         try:
-            return fn()
-        except JustdialUpstreamError as e:
+            result = fn()
+        except JustdialBlocked as e:
             last = e
+            _breaker.record_blocked()
             _drop_session()
             if attempt < attempts:
                 time.sleep(config.RETRY_BACKOFF * min(attempt, 2))
+            continue
+        except JustdialUpstreamError as e:
+            last = e
+            _breaker.record_other()
+            _drop_session()
+            if attempt < attempts:
+                time.sleep(config.RETRY_BACKOFF * min(attempt, 2))
+            continue
+        except Exception:
+            _breaker.record_other()
+            raise
+        _breaker.record_success()
+        return result
     raise last
 
 

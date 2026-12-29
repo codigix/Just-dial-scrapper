@@ -4,7 +4,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from fastapi_app import app
-from scraper_errors import NotFound
+from scraper_errors import NotFound, Unavailable, UpstreamError
 
 client = TestClient(app)
 
@@ -76,3 +76,20 @@ def test_response_json_structure_unchanged(mock_find):
     mock_find.return_value = _fake_search()
     resp = client.get("/business/details", params={"name": "Taj Mahal Palace", "city": "Mumbai", "area": "Andheri"})
     assert set(resp.json().keys()) == {"query", "city", "results"}
+
+
+@patch("fastapi_app.company_find")
+def test_upstream_blocked_returns_503_with_retry_after(mock_find):
+    mock_find.side_effect = Unavailable("no cached data available")
+    resp = client.get("/business/details", params={"name": "Taj Mahal Palace", "city": "Mumbai"})
+    assert resp.status_code == 503
+    assert resp.json()["error_code"] == "UPSTREAM_BLOCKED"
+    assert resp.headers["retry-after"] == "120"
+
+
+@patch("fastapi_app.company_find")
+def test_plain_upstream_error_still_returns_502(mock_find):
+    mock_find.side_effect = UpstreamError("transport failure")
+    resp = client.get("/business/details", params={"name": "Taj Mahal Palace", "city": "Mumbai"})
+    assert resp.status_code == 502
+    assert "error_code" not in resp.json()

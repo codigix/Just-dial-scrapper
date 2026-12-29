@@ -39,6 +39,12 @@ RETRY_BACKOFF = 2          # seconds, multiplied by the attempt number
 # at random with a blank page; these calls get a longer retry ladder.
 JUSTDIAL_API_EXIT_ATTEMPTS = 6
 
+# Circuit breaker: after this many Akamai blocks (403/429/stub) in a row,
+# stop hitting the network for JUSTDIAL_BREAKER_COOLDOWN seconds and fail
+# fast instead (one probe request is let through once the cooldown ends).
+JUSTDIAL_BREAKER_THRESHOLD = int(os.environ.get("JUSTDIAL_BREAKER_THRESHOLD", "3"))
+JUSTDIAL_BREAKER_COOLDOWN = int(os.environ.get("JUSTDIAL_BREAKER_COOLDOWN", "300"))
+
 # The site's Next.js build id (a date stamp). Only the first request uses it:
 # when Justdial deploys, the scraper reads the new id from the answer itself.
 JUSTDIAL_BUILD_ID_SEED = "17102026"
