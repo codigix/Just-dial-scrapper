@@ -1,0 +1,34 @@
+"""One route: a business name in, its full Justdial details out.
+
+    uvicorn fastapi_app:app --host 0.0.0.0 --port 8000 --reload
+
+Then open http://localhost:8000/docs
+"""
+from fastapi import FastAPI, Query
+from fastapi.responses import JSONResponse
+
+from justdial.api import company_find
+from justdial.refs import resolve_query
+from scraper_errors import BadRequest, NotFound, UpstreamError
+
+app = FastAPI(title="Justdial Business Lookup")
+
+
+@app.get("/business/details")
+def business_details(
+    name: str = Query(..., description="Business name to look up, e.g. 'Taj Mahal Palace'"),
+    city: str = Query(..., description="Indian city it's in, e.g. 'Mumbai'"),
+):
+    """Searches Justdial for `name` in `city` and returns full details
+    (contacts, address, hours, GST, services, photos, reviews) for every match."""
+    try:
+        found = company_find(resolve_query(name), city=city)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except BadRequest as e:
+        return JSONResponse({"error": f"justdial rejected the request: {e}"}, status_code=400)
+    except NotFound as e:
+        return JSONResponse({"error": str(e) or "not found"}, status_code=404)
+    except UpstreamError as e:
+        return JSONResponse({"error": f"justdial is unreachable or blocked: {e}"}, status_code=502)
+    return {"query": name, "city": city, "results": found["results"]}
