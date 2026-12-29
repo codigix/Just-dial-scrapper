@@ -1,5 +1,6 @@
 """Configuration for the Justdial Scraper. Everything can be set with an
-environment variable; the defaults work out of the box.
+environment variable or in a .env file next to this one (a real environment
+variable wins); the defaults work out of the box.
 
     PORT            port the API listens on (default 8000)
     JUSTDIAL_PROXY  proxy URL for every request, e.g. http://user:pass@host:port
@@ -13,6 +14,20 @@ Everything else below is a plain constant with a working default — edit it
 here if you need to.
 """
 import os
+
+
+def load_env(path):
+    """Put KEY=value lines of a .env file into os.environ, if the file exists."""
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            key, sep, value = line.strip().partition("=")
+            if sep and not key.startswith("#"):
+                os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+load_env(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 PORT = int(os.environ.get("PORT", "8000"))
 
