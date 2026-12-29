@@ -269,16 +269,16 @@ def build_id():
         return _build["id"]
 
 
-def _learn_build_id(html):
+def _learn_build_id(html, used):
     """A 404 from a stale data route is the site's own 404 page, whose
-    __NEXT_DATA__ names the live buildId."""
+    __NEXT_DATA__ names the live buildId. True when it differs from the id the
+    request `used` (another thread may have stored the new one already)."""
     data = next_data(html) or {}
     new = data.get("buildId")
     if new and re.fullmatch(r"[A-Za-z0-9_-]{4,64}", str(new)):
         with _build["lock"]:
-            changed = new != _build["id"]
             _build["id"] = new
-        return changed
+        return new != used
     return False
 
 
@@ -301,14 +301,15 @@ def _data_route(page, params, label):
     """GET /_next/data/<buildId>/<page>.json?<params> -> DataRoute."""
     def once():
         for stale_retry in (False, True):
-            url = f"{SITE}/_next/data/{build_id()}/{page}.json?{urlencode(params)}"
+            used = build_id()
+            url = f"{SITE}/_next/data/{used}/{page}.json?{urlencode(params)}"
             try:
                 resp = _fresh(_session()).get(url, headers=PAGE_HEADERS, timeout=PAGE_TIMEOUT,
                                               allow_redirects=False)
             except Exception as e:
                 raise JustdialUpstreamError(f"request failed: {type(e).__name__}: {e}")
             if resp.status_code == 404:
-                if not stale_retry and _learn_build_id(resp.text):
+                if not stale_retry and _learn_build_id(resp.text, used):
                     continue      # the deploy moved; retry on the live buildId
                 raise JustdialNotFound(f"{label} not found")
             text = _classify(resp, label)

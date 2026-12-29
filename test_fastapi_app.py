@@ -93,3 +93,11 @@ def test_plain_upstream_error_still_returns_502(mock_find):
     resp = client.get("/business/details", params={"name": "Taj Mahal Palace", "city": "Mumbai"})
     assert resp.status_code == 502
     assert "error_code" not in resp.json()
+
+
+@patch("fastapi_app.company_find")
+def test_saved_answer_is_flagged_stale(mock_find):
+    mock_find.return_value = {**_fake_search(), "data_source": "cached", "is_stale": True}
+    body = client.get("/business/details", params={"name": "Taj Mahal Palace", "city": "Mumbai"}).json()
+    assert body["is_stale"] is True
+    assert body["data_source"] == "cached"

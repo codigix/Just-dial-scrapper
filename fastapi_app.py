@@ -36,4 +36,5 @@ def business_details(
                             headers={"Retry-After": str(e.retry_after)})
     except UpstreamError as e:
         return JSONResponse({"error": f"justdial is unreachable or blocked: {e}"}, status_code=502)
-    return {"query": name, "city": city, "results": found["results"]}
+    stale = {k: found[k] for k in ("data_source", "is_stale") if k in found}
+    return {"query": name, "city": city, **stale, "results": found["results"]}
