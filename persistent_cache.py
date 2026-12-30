@@ -23,7 +23,6 @@ def _connection():
     if _conn is None:
         _conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
         _conn.execute("PRAGMA busy_timeout = 30000")
-        _conn.execute("PRAGMA journal_mode = WAL")
         _conn.execute("CREATE TABLE IF NOT EXISTS fallback (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         _conn.commit()
     return _conn

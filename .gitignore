@@ -12,6 +12,7 @@ venv/
 
 /output/
 /debug/
+fallback_cache.sqlite*
 **/.DS_Store
 .ruff_cache/
 .mypy_cache/
